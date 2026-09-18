@@ -1,0 +1,46 @@
+# ===== 构建产物 =====
+build/
+CMakeCache.txt
+CMakeFiles/
+*.vcxproj
+*.vcxproj.filters
+*.tlog
+*.obj
+*.pdb
+*.lastbuildstate
+*.recipe
+AutogenUsed*.txt
+ParseCache*.txt
+build_output.txt
+cfg.txt
+
+# ===== 部署产物（含 Qt 动态库与可执行文件） =====
+deploy/
+ssl/
+*.exe
+*.dll
+
+# ===== 数据文件（重要：个人笔记与配置，绝不入库） =====
+*.db
+*.sqlite
+*.sqlite3
+notebook.db*
+
+# ===== 日志与临时文件 =====
+*.log
+log/
+*.tmp
+*.bak
+*~
+
+# ===== 编辑器 / IDE =====
+.vscode/
+.idea/
+*.user
+*.autosave
+.workbuddy/
+
+# ===== 系统文件 =====
+Thumbs.db
+desktop.ini
+.DS_Store

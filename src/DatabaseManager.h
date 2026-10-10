@@ -38,6 +38,7 @@ public:
     // ---------- 笔记 ----------
     int  addNote(const Note& note);
     bool updateNote(const Note& note);              // 含 content/title/category/favorite
+    bool setNoteCategory(int noteId, int categoryId);   // 只改分类（笔记重新归类）
     bool deleteNote(int id);                        // 逻辑删除 → 回收站
     bool restoreNote(int id);                       // 从回收站恢复
     bool purgeNote(int id);                         // 彻底删除（含标签关联）

@@ -269,6 +269,21 @@ bool DatabaseManager::updateNote(const Note& note)
     return q.exec();
 }
 
+// 只改分类（笔记重新归类；不碰内容，避免覆盖编辑器里未保存的正文）
+bool DatabaseManager::setNoteCategory(int noteId, int categoryId)
+{
+    QSqlQuery q(*m_db);
+    q.prepare("UPDATE notes SET category_id=?, updated_at=? WHERE id=?");
+    q.addBindValue(categoryId < 0 ? 0 : categoryId);
+    q.addBindValue(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"));
+    q.addBindValue(noteId);
+    if (!q.exec()) {
+        qWarning() << "[DB] setNoteCategory 失败:" << q.lastError().text();
+        return false;
+    }
+    return true;
+}
+
 bool DatabaseManager::deleteNote(int id)
 {
     QSqlQuery q(*m_db);

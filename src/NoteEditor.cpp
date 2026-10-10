@@ -48,6 +48,8 @@
 #include "AiAssistant.h"
 #include "AiDialog.h"
 #include "AiHistoryDialog.h"
+#include "AnnotationDialog.h"
+#include "RichCardUtils.h"
 #include "DatabaseManager.h"
 #include "CodeHighlighter.h"
 
@@ -293,53 +295,19 @@ NoteEditor::NoteEditor(QWidget* parent)
         }
     };
 
-    // 批注标记点击 → 弹小窗查看，并可编辑
+    // 批注标记点击 → 弹窗查看（可滚动、支持卡片/代码块），点「编辑」可修改
     static_cast<CodeTextEdit*>(m_editor)->annotationClickHandler = [this](const QString& anchor) {
-        QString note = QUrl::fromPercentEncoding(
-            anchor.mid(QStringLiteral("annotation:").size()).toUtf8());
-        if (note.trimmed().isEmpty())
+        bool rich = false;
+        QString payload = AnnotationDialog::decode(anchor, &rich);
+        if (payload.trimmed().isEmpty())
             return;
 
-        auto* dlg = new QDialog(this);
-        dlg->setWindowTitle(QStringLiteral("📝 批注"));
-        dlg->setAttribute(Qt::WA_DeleteOnClose);
-        auto* lay = new QVBoxLayout(dlg);
-        lay->setContentsMargins(16, 14, 16, 12);
-        lay->setSpacing(10);
-
-        auto* body = new QLabel(note, dlg);
-        body->setWordWrap(true);
-        body->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        body->setStyleSheet(QStringLiteral("font-size:13px;color:%1;")
-                                .arg(isDarkTheme() ? "#e8eaf0" : "#333333"));
-        lay->addWidget(body);
-
-        auto* btnRow = new QHBoxLayout();
-        btnRow->addStretch();
-        // 编辑按钮：修改批注内容后更新文档中的链接
-        auto* editBtn = new QPushButton(QStringLiteral("✏️ 编辑"), dlg);
-        editBtn->setObjectName("btnSecondary");
-        connect(editBtn, &QPushButton::clicked, this, [this, dlg, anchor, note]() {
-            bool ok = false;
-            QString newNote = getMultiLineInput(
-                QStringLiteral("✏️ 编辑批注"), QStringLiteral("批注内容："), note, &ok);
-            if (ok && !newNote.trimmed().isEmpty() && newNote.trimmed() != note) {
-                QString newHref = QStringLiteral("annotation:%1")
-                                      .arg(QString::fromUtf8(QUrl::toPercentEncoding(newNote.trimmed())));
+        AnnotationDialog dlg(payload, rich, false, this);
+        if (dlg.exec() == QDialog::Accepted && dlg.wasEdited()) {
+            QString newHref = AnnotationDialog::encodeHref(dlg.html());
+            if (newHref != anchor)
                 updateAnnotationHref(anchor, newHref);
-            }
-            dlg->accept();
-        });
-        btnRow->addWidget(editBtn);
-
-        auto* okBtn = new QPushButton(QStringLiteral("知道了"), dlg);
-        okBtn->setObjectName("btnPrimary");
-        connect(okBtn, &QPushButton::clicked, dlg, &QDialog::accept);
-        btnRow->addWidget(okBtn);
-        lay->addLayout(btnRow);
-
-        dlg->adjustSize();
-        dlg->exec();
+        }
     };
 
     // 目录条目点击 → 跳转到对应位置
@@ -712,6 +680,9 @@ void NoteEditor::createToolBars()
 void NoteEditor::setContent(const QString& html)
 {
     m_editor->setHtml(html);
+    // Qt 的 HTML 导入不保留自定义块属性（代码块标记/语言会丢），这里按"语言标签行"重建，
+    // 否则重新打开笔记后代码块既没有高亮，右键也没有"复制/删除代码块"
+    restoreCodeBlockProps();
     // 强制全量重新高亮：老笔记代码块里的深色文字立即被显示层浅色覆盖
     if (m_highlighter)
         m_highlighter->rehighlight();
@@ -720,6 +691,54 @@ void NoteEditor::setContent(const QString& html)
     updateWordCount();
     m_saveLbl->setText(QStringLiteral("✓ 已保存"));
     m_saveLbl->setStyleSheet("color:#10b981;font-size:12px;padding-left:10px;");
+}
+
+// ============================================================================
+// 重建代码块属性（Qt 不导出自定义块属性，重开笔记时按标签行恢复）
+//   代码块卡片内的首行固定是 "# Python 代码块" / "// C++ 代码块" 形式
+// ============================================================================
+void NoteEditor::restoreCodeBlockProps()
+{
+    QTextDocument* doc = m_editor->document();
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        QString t = b.text().trimmed();
+        if (!t.endsWith(QStringLiteral("代码块")))
+            continue;
+        QString mark;
+        if (t.startsWith(QStringLiteral("# ")))
+            mark = QStringLiteral("# ");
+        else if (t.startsWith(QStringLiteral("// ")))
+            mark = QStringLiteral("// ");
+        if (mark.isEmpty())
+            continue;
+
+        QTextCursor probe(doc);
+        probe.setPosition(b.position());
+        QTextTable* table = probe.currentTable();
+        if (!table)                      // 标签行必须在卡片表格内才算代码块
+            continue;
+
+        QString lang = t.mid(mark.size());
+        lang.chop(QStringLiteral("代码块").size());
+        lang = lang.trimmed();
+        if (lang.isEmpty())
+            lang = QStringLiteral("其他");
+
+        // 标签行之后到表格结束的块 → 全部标为代码块（含语言）
+        QTextBlock last = table->lastCursorPosition().block();
+        for (QTextBlock nb = b.next();
+             nb.isValid() && nb.position() <= last.position();
+             nb = nb.next()) {
+            QTextCursor c(nb);
+            QTextBlockFormat bf = nb.blockFormat();
+            if (bf.hasProperty(kCodeBlockProp)
+                && bf.stringProperty(kLangProp) == lang)
+                continue;                // 已经是了，别重复写
+            bf.setProperty(kCodeBlockProp, true);
+            bf.setProperty(kLangProp, lang);
+            c.setBlockFormat(bf);
+        }
+    }
 }
 
 QString NoteEditor::content() const
@@ -780,67 +799,8 @@ void NoteEditor::mergeFormatOnWordOrSelection(const QTextCharFormat& format)
 
 void NoteEditor::setCodeBlock()
 {
-    // 深色代码卡片（VS Code 风格）：
-    // 1x1 表格 = 边框 + 内边距 + 深色背景，整体独立成卡
-    const QColor codeBg(38, 42, 50);        // 深灰底（固定深色卡片）
-    const QColor border(74, 82, 98);        // 深蓝灰边框
-    const QColor fg(240, 240, 240);         // 浅色文字（深底必浅字）
-    const QColor tagColor(168, 178, 190);   // 语言标签
-
-    QTextCursor cursor = m_editor->textCursor();
-    cursor.beginEditBlock();
-
-    QTextTableFormat tf;
-    tf.setBorder(1);
-    tf.setBorderBrush(border);
-    tf.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
-    tf.setCellPadding(10);
-    tf.setCellSpacing(0);
-    tf.setLeftMargin(6);
-    tf.setRightMargin(6);
-    tf.setWidth(QTextLength(QTextLength::PercentageLength, 98));
-    QTextTable* table = cursor.insertTable(1, 1, tf);
-
-    if (table) {
-        QTextTableCell cell = table->cellAt(0, 0);
-        QTextCharFormat cf = cell.format();
-        cf.setBackground(codeBg);
-        cell.setFormat(cf);
-
-        QTextCursor cc = cell.firstCursorPosition();
-        // 单元格内首块：代码块属性 + 语言（供语法高亮/识别/复制删除）
-        QTextBlockFormat bf = cc.blockFormat();
-        bf.setProperty(kCodeBlockProp, true);
-        bf.setProperty(kLangProp, currentLang());
-        bf.setLeftMargin(8);
-        bf.setRightMargin(8);
-        bf.setTopMargin(4);
-        bf.setBottomMargin(4);
-        cc.setBlockFormat(bf);
-
-        // 语言标签行
-        QTextCharFormat tagFmt;
-        tagFmt.setForeground(tagColor);
-        tagFmt.setFontItalic(true);
-        tagFmt.setFontPointSize(9);
-        tagFmt.setFontFamily(QStringLiteral("Microsoft YaHei"));
-        QString lang = currentLang();
-        QString commentMark = (lang == QStringLiteral("Python") || lang == QStringLiteral("Shell")
-                               || lang == QStringLiteral("SQL"))
-                                  ? QStringLiteral("#") : QStringLiteral("//");
-        cc.insertText(QStringLiteral("%1 %2 代码块").arg(commentMark, lang), tagFmt);
-        cc.insertBlock();   // 新块继承代码块属性
-
-        // 代码输入格式：等宽字体 + 浅色（任何主题都清晰）
-        QTextCharFormat codeFmt;
-        codeFmt.setFontFamily(QStringLiteral("Consolas"));
-        codeFmt.setFontPointSize(12);
-        codeFmt.setForeground(fg);
-        m_editor->setTextCursor(cc);
-        m_editor->setCurrentCharFormat(codeFmt);
-    }
-
-    cursor.endEditBlock();
+    // 卡片实现见 RichCardUtils（与批注窗口共用，保证两处视觉/行为一致）
+    RichCardUtils::insertCodeCard(m_editor, currentLang());
     m_editor->setFocus();
     emit cardInserted(QStringLiteral("code"));
 }
@@ -902,16 +862,13 @@ QString NoteEditor::currentLang() const
 
 void NoteEditor::insertAnnotation()
 {
-    // 批注（Word/WPS 风格）：在正文插入 📝 链接标记，点击弹出小窗查看批注
-    // 批注内容 URL 编码后存在链接 href 中，随笔记一起保存，不占正文版面
-    bool ok = false;
-    QString note = getMultiLineInput(QStringLiteral("📝 添加批注"),
-                                     QStringLiteral("批注内容（可多行）："), QString(), &ok);
-    if (!ok || note.trimmed().isEmpty())
+    // 批注（Word/WPS 风格）：正文插 📝 标记，点击弹窗查看/编辑
+    // 内容（富文本 HTML）URL 编码后存在链接 href 中，随笔记保存，不占正文版面
+    AnnotationDialog dlg(QString(), true, true, this);
+    if (dlg.exec() != QDialog::Accepted || !dlg.wasEdited())
         return;
 
-    QString href = QStringLiteral("annotation:%1")
-                       .arg(QString::fromUtf8(QUrl::toPercentEncoding(note.trimmed())));
+    QString href = AnnotationDialog::encodeHref(dlg.html());
 
     QTextCursor cursor = m_editor->textCursor();
     // 醒目的批注标签（橙底白字），点击可查看/编辑
@@ -923,6 +880,7 @@ void NoteEditor::insertAnnotation()
         .arg(href, markBg.name()));
     resetInputFormat();
     m_editor->setFocus();
+    RichCardUtils::keepCursorVisible(m_editor);
     emit cardInserted(QStringLiteral("annotation"));
 }
 
@@ -948,66 +906,7 @@ void NoteEditor::insertHorizontalLine()
 // ============================================================================
 void NoteEditor::insertCallout(const QString& type)
 {
-    struct CalloutInfo { QString title, icon; QColor bg, border, fg; };
-    bool dark = isDarkTheme();
-    CalloutInfo info;
-    if (type == "warning")
-        info = {QStringLiteral("警告"), QStringLiteral("⚠️"),
-                dark ? QColor(58, 44, 20) : QColor("#fff8e1"),
-                dark ? QColor("#e0a83c") : QColor("#e0a83c"),
-                dark ? QColor("#ffd27a") : QColor("#b26a00")};
-    else if (type == "danger")
-        info = {QStringLiteral("危险"), QStringLiteral("❌"),
-                dark ? QColor(62, 32, 30) : QColor("#fdecea"),
-                dark ? QColor("#e05d5a") : QColor("#e05d5a"),
-                dark ? QColor("#ff9d9a") : QColor("#c5221f")};
-    else if (type == "success")
-        info = {QStringLiteral("要点"), QStringLiteral("✅"),
-                dark ? QColor(30, 52, 36) : QColor("#e8f5e9"),
-                dark ? QColor("#3fae62") : QColor("#3fae62"),
-                dark ? QColor("#8ce0a8") : QColor("#1e8e3e")};
-    else
-        info = {QStringLiteral("提示"), QStringLiteral("💡"),
-                dark ? QColor(28, 40, 60) : QColor("#e8f0fe"),
-                dark ? QColor("#5b9cf5") : QColor("#5b9cf5"),
-                dark ? QColor("#9cc4ff") : QColor("#1a73e8")};
-
-    QTextCursor cursor = m_editor->textCursor();
-    cursor.beginEditBlock();
-
-    // 1x1 表格作为卡片容器：完整边框 + 内边距 + 背景色（多段内容也保持整体）
-    QTextTableFormat tf;
-    tf.setBorder(1);
-    tf.setBorderBrush(info.border);
-    tf.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
-    tf.setCellPadding(12);
-    tf.setCellSpacing(0);
-    tf.setLeftMargin(6);
-    tf.setRightMargin(6);
-    tf.setWidth(QTextLength(QTextLength::PercentageLength, 98));
-    QTextTable* table = cursor.insertTable(1, 1, tf);
-
-    if (table) {
-        QTextTableCell cell = table->cellAt(0, 0);
-        QTextCharFormat cf = cell.format();
-        cf.setBackground(info.bg);
-        cell.setFormat(cf);
-
-        QTextCursor cc = cell.firstCursorPosition();
-        // 标题行（图标 + 加粗标题）
-        QTextCharFormat titleFmt;
-        titleFmt.setForeground(info.fg);
-        titleFmt.setFontWeight(QFont::Bold);
-        titleFmt.setFontPointSize(12);
-        titleFmt.setFontFamily(QStringLiteral("Microsoft YaHei"));
-        cc.insertText(QStringLiteral("%1 %2").arg(info.icon, info.title), titleFmt);
-        cc.insertBlock();
-        // 正文恢复默认格式
-        cc.setCharFormat(QTextCharFormat());
-        m_editor->setTextCursor(cc);
-    }
-
-    cursor.endEditBlock();
+    RichCardUtils::insertCalloutCard(m_editor, type, isDarkTheme());
     resetInputFormat();
     m_editor->setFocus();
     emit cardInserted(QStringLiteral("callout"));
@@ -1023,37 +922,7 @@ void NoteEditor::insertTableCard()
                                     QStringLiteral("列数:"), 3, 1, 20, 1, &okCol);
     if (!okCol) return;
 
-    bool dark = isDarkTheme();
-    QColor borderColor = dark ? QColor(72, 80, 102) : QColor(203, 208, 220);
-    QColor headBg     = dark ? QColor(52, 60, 82)  : QColor(244, 246, 250);
-
-    QTextCursor cursor = m_editor->textCursor();
-    QTextTable* table = cursor.insertTable(rows, cols);
-    if (table) {
-        QTextTableFormat tf = table->format();
-        tf.setBorderStyle(QTextFrameFormat::BorderStyle_Solid);
-        tf.setBorder(1);
-        tf.setBorderBrush(borderColor);
-        tf.setCellPadding(8);
-        tf.setCellSpacing(0);
-        tf.setWidth(QTextLength(QTextLength::PercentageLength, 98));
-        table->setFormat(tf);
-
-        // 表头行：加粗 + 浅背景 + 居中
-        for (int c = 0; c < cols; ++c) {
-            QTextTableCell cell = table->cellAt(0, c);
-            QTextCharFormat cf = cell.format();
-            cf.setBackground(headBg);
-            cell.setFormat(cf);
-            QTextCursor cc = cell.firstCursorPosition();
-            QTextCharFormat headFmt;
-            headFmt.setFontWeight(QFont::Bold);
-            cc.insertText(QStringLiteral("表头 %1").arg(c + 1), headFmt);
-        }
-        // 光标定位到第一个数据格
-        QTextTableCell firstData = table->cellAt(1, 0);
-        m_editor->setTextCursor(firstData.firstCursorPosition());
-    }
+    RichCardUtils::insertTableCard(m_editor, rows, cols, isDarkTheme());
     resetInputFormat();
     m_editor->setFocus();
     emit cardInserted(QStringLiteral("table"));
@@ -1090,6 +959,7 @@ void NoteEditor::insertImageCard()
                        .arg(mime, QString::fromLatin1(data.toBase64()));
     m_editor->textCursor().insertHtml(html);
     m_editor->setFocus();
+    RichCardUtils::keepCursorVisible(m_editor);
     emit cardInserted(QStringLiteral("image"));
 }
 
@@ -1121,31 +991,7 @@ void NoteEditor::insertLinkCard()
 
 void NoteEditor::insertFormulaCard()
 {
-    bool dark = isDarkTheme();
-    // 公式卡配色随主题（浅色：浅紫底深紫字；暗色：深紫底浅紫字）
-    QColor bg  = dark ? QColor(40, 34, 66) : QColor("#f3efff");
-    QColor fg  = dark ? QColor("#c3b5f5")  : QColor("#4a3f8f");
-
-    QTextCursor cursor = m_editor->textCursor();
-    cursor.beginEditBlock();
-
-    QTextBlockFormat bf;
-    bf.setAlignment(Qt::AlignHCenter);
-    bf.setBackground(bg);
-    bf.setLeftMargin(20);
-    bf.setRightMargin(20);
-    bf.setTopMargin(10);
-    bf.setBottomMargin(10);
-    cursor.mergeBlockFormat(bf);
-
-    QTextCharFormat fmt;
-    fmt.setFontFamily(QStringLiteral("Cambria Math"));
-    fmt.setFontPointSize(14);
-    fmt.setForeground(fg);
-    cursor.insertText(QStringLiteral("  "), fmt);
-
-    cursor.endEditBlock();
-    m_editor->setTextCursor(cursor);
+    RichCardUtils::insertFormulaCard(m_editor, isDarkTheme());
     resetInputFormat();
     m_editor->setFocus();
     emit cardInserted(QStringLiteral("formula"));
@@ -1619,10 +1465,10 @@ void NoteEditor::aiAction(const QString& action)
         title = QStringLiteral("🏷️ 生成标题");
         prompt = QStringLiteral("请为以下内容生成 3 个简洁、准确、吸引人的中文标题候选，每个标题单独一行，不要编号：\n\n%1").arg(text);
     } else if (action == "free") {
+        // 用自绘输入框（颜色写死，暗色主题下不会白底白字；QInputDialog 会）
         bool ok = false;
-        QString question = QInputDialog::getMultiLineText(
-            this, QStringLiteral("💬 自由提问"), QStringLiteral("你想问什么？"),
-            text, &ok);
+        QString question = getMultiLineInput(QStringLiteral("💬 自由提问"),
+                                             QStringLiteral("你想问什么？"), text, &ok);
         if (!ok || question.trimmed().isEmpty())
             return;
         title = QStringLiteral("💬 AI 回答");

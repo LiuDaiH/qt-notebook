@@ -41,6 +41,8 @@ set(SOURCES
     src/MascotDialog.cpp
     src/CodeHighlighter.cpp
     src/LearningDashboard.cpp
+    src/RichCardUtils.cpp
+    src/AnnotationDialog.cpp
 )
 
 set(HEADERS
@@ -60,6 +62,8 @@ set(HEADERS
     src/MascotDialog.h
     src/CodeHighlighter.h
     src/LearningDashboard.h
+    src/RichCardUtils.h
+    src/AnnotationDialog.h
 )
 
 # ---- 可执行目标 ----

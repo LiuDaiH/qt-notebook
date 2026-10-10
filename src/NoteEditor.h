@@ -99,6 +99,7 @@ private:
     bool isDarkTheme() const;                        // 当前主题是否为暗色
     QColor settingColor(const QString& key, const QString& def) const;  // 读颜色设置
     void resetInputFormat();                         // 重置光标输入格式（防止颜色/效果残留）
+    void restoreCodeBlockProps();                    // 重开笔记时按语言标签行重建代码块属性
 
     // AI 助手
     void aiAction(const QString& action);

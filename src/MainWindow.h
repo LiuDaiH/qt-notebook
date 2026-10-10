@@ -108,6 +108,8 @@ private:
     int  currentNoteId() const;
     void setCurrentView(ViewMode mode, int categoryId = 0, const QString& tag = QString());
     void updateNoteListActions();
+    void moveNotesToCategory(const QVector<int>& noteIds, int categoryId);   // 笔记重新归类
+    void updateMascotPlayArea();                                            // 吉祥物巡逻范围/让路区
 
     // 动画辅助
     void setupGlowFollower();
@@ -168,6 +170,7 @@ private:
     EdgeBarsWidget*  m_edgeBars = nullptr;       // 四边能量条
     HudOverlay*      m_hudOverlay = nullptr;     // 全息 HUD 覆盖层
     MascotWidget*    m_mascot = nullptr;         // 互动吉祥物（底部巡逻）
+    bool             m_mascotRoam = false;       // 吉祥物是否全窗口自由巡逻
     int              m_lastMilestone = 0;        // 字数里程碑（小人鼓励用）
 
     // 欢迎页

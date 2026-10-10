@@ -30,6 +30,9 @@
 #include <QFileInfo>
 #include <QEvent>
 #include <QCursor>
+#include <QMimeData>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QGraphicsOpacityEffect>
 #include <QPropertyAnimation>
 #include <QStackedWidget>
@@ -59,6 +62,124 @@
 static const int kItemAll       = -1;
 static const int kItemFavorite  = -2;
 static const int kItemTrash     = -3;
+
+// 笔记拖拽用的自定义 MIME 类型（拖动笔记到分类树 = 重新归类）
+static const char* kNoteMimeType = "application/x-notebook-notes";
+
+// ============================================================================
+// NoteListWidget - 笔记列表
+//  拖动时只带"笔记 id"（默认的 model 数据列表太长，且拿不到稳定的 id）
+// ============================================================================
+class NoteListWidget : public QListWidget
+{
+public:
+    using QListWidget::QListWidget;
+
+protected:
+    QMimeData* mimeData(const QList<QListWidgetItem*> items) const override
+    {
+        auto* md = new QMimeData();
+        QStringList ids;
+        for (QListWidgetItem* it : items) {
+            if (!it) continue;
+            int id = it->data(Qt::UserRole).toInt();
+            if (id > 0)
+                ids << QString::number(id);
+        }
+        if (ids.isEmpty()) {
+            delete md;
+            return nullptr;
+        }
+        md->setData(kNoteMimeType, ids.join(',').toUtf8());
+        return md;
+    }
+};
+
+// ============================================================================
+// CategoryTreeWidget - 分类树
+//  接受从笔记列表拖过来的笔记：落到分类上 = 移入该分类，落到「全部笔记」= 移出分类
+// ============================================================================
+class CategoryTreeWidget : public QTreeWidget
+{
+public:
+    using QTreeWidget::QTreeWidget;
+
+    // 回调：目标分类 id（0 = 未分类）+ 被拖的笔记 id 列表
+    std::function<void(int, QVector<int>)> notesDropped;
+
+protected:
+    int dropTargetCategory(const QPoint& pos, bool* valid) const
+    {
+        if (valid) *valid = false;
+        QTreeWidgetItem* item = itemAt(pos);
+        if (!item)
+            return -1;
+        QString type = item->data(0, Qt::UserRole + 1).toString();
+        if (type == "cat") {
+            int cid = item->data(0, Qt::UserRole).toInt();
+            if (cid > 0 && valid) *valid = true;
+            return cid;
+        }
+        if (type == "all") {          // 拖到「全部笔记」= 移出分类
+            if (valid) *valid = true;
+            return 0;
+        }
+        return -1;                    // 收藏 / 回收站 不接受
+    }
+
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(kNoteMimeType)) {
+            event->setDropAction(Qt::MoveAction);
+            event->accept();
+            return;
+        }
+        QTreeWidget::dragEnterEvent(event);
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(kNoteMimeType)) {
+            QTreeWidgetItem* item = itemAt(event->pos());
+            setCurrentItem(item);       // 高亮候选分类，看得见要落到哪
+            bool valid = false;
+            dropTargetCategory(event->pos(), &valid);
+            if (valid) {
+                event->setDropAction(Qt::MoveAction);
+                event->accept();
+            } else {
+                event->ignore();
+            }
+            return;
+        }
+        QTreeWidget::dragMoveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        if (event->mimeData()->hasFormat(kNoteMimeType)) {
+            bool valid = false;
+            int cid = dropTargetCategory(event->pos(), &valid);
+            if (!valid) {
+                event->ignore();
+                return;
+            }
+            QVector<int> ids;
+            const QStringList parts = QString::fromUtf8(event->mimeData()->data(kNoteMimeType))
+                                          .split(QLatin1Char(','));
+            for (const QString& p : parts) {
+                if (!p.trimmed().isEmpty())
+                    ids.append(p.toInt());
+            }
+            event->setDropAction(Qt::MoveAction);
+            event->accept();
+            if (!ids.isEmpty() && notesDropped)
+                notesDropped(cid, ids);
+            return;
+        }
+        QTreeWidget::dropEvent(event);
+    }
+};
 
 // ============================================================================
 // BorderGlowWidget - 宽渐变彩色相框（替代 4px 细边框）
@@ -330,6 +451,10 @@ public:
         // 读取形象设置
         m_role = DatabaseManager::instance().getSetting("mascot_role", "0").toInt();
         m_colorKey = DatabaseManager::instance().getSetting("mascot_color", "blue");
+        // 半透明让路：不挡正文（鼠标靠近/悬停时恢复清晰）
+        m_effect = new QGraphicsOpacityEffect(this);
+        m_effect->setOpacity(m_opacity);
+        setGraphicsEffect(m_effect);
         m_timer.setInterval(40);
         connect(&m_timer, &QTimer::timeout, this, [this]() {
             // 巡逻走路（左右往返）
@@ -338,6 +463,18 @@ public:
             if (m_x >= m_xMax - width()) { m_x = m_xMax - width(); m_dir = -1; }
             m_walkPhase += 0.22;
             move(qRound(m_x), m_baseY);
+
+            // ---- 让路：鼠标在编辑区/正文附近 → 淡出让位；悬停在自己身上 → 完全显示 ----
+            {
+                QPoint g = QCursor::pos();
+                bool overMe = rect().contains(mapFromGlobal(g));
+                bool busy   = m_busyRect.isValid() && m_busyRect.contains(g);
+                double target = overMe ? 1.0 : (busy ? 0.20 : 0.62);
+                if (qAbs(target - m_opacity) > 0.005) {
+                    m_opacity += (target - m_opacity) * 0.18;   // 平滑过渡
+                    if (m_effect) m_effect->setOpacity(m_opacity);
+                }
+            }
 
             // 眨眼周期
             if (!m_blink) {
@@ -401,6 +538,9 @@ public:
     void setPlayArea(int xMin, int xMax) { m_xMin = xMin; m_xMax = xMax; }
     void setBaseY(int y) { m_baseY = y; }
 
+    // 遮挡敏感区（全局坐标，通常是编辑区/笔记列表）：鼠标在这里面时小人自动淡出
+    void setBusyRect(const QRect& globalRect) { m_busyRect = globalRect; }
+
     // 眼睛看向鼠标
     void setLookTarget(const QPoint& globalPos)
     {
@@ -434,6 +574,11 @@ public:
     // 战报 / 问答对话框入口回调（由 MainWindow 注入）
     std::function<void()> statsRequested;
     std::function<void()> dialogRequested;
+    // 巡逻范围切换回调（true = 全窗口自由巡逻）
+    std::function<void(bool)> roamToggleRequested;
+
+    bool roamFull() const { return m_roamFull; }
+    void setRoamFull(bool on) { m_roamFull = on; m_dir = 1; }
 
 protected:
     void mousePressEvent(QMouseEvent*) override
@@ -460,6 +605,21 @@ protected:
         menu.addAction(QStringLiteral("🎉 再庆祝一次"), [this]() {
             celebrate();
             say(QStringLiteral("哈哈，再来一次！"));
+        });
+        menu.addSeparator();
+        QAction* roamAct = menu.addAction(QStringLiteral("🧭 自由巡逻（全窗口）"));
+        roamAct->setCheckable(true);
+        roamAct->setChecked(m_roamFull);
+        roamAct->setToolTip(QStringLiteral("不勾选时只在左侧栏待着，绝不挡正文；\n"
+                                           "勾选后全场散步（半透明，鼠标靠近自动淡出）"));
+        connect(roamAct, &QAction::triggered, this, [this](bool on) {
+            m_roamFull = on;
+            DatabaseManager::instance().setSetting("mascot_roam", on ? "1" : "0");
+            m_dir = 1;
+            if (roamToggleRequested)
+                roamToggleRequested(on);
+            say(on ? QStringLiteral("好嘞，全场随便逛～")
+                   : QStringLiteral("那我就在左边待着，不挡你写字"));
         });
         menu.exec(event->globalPos());
     }
@@ -735,6 +895,11 @@ private:
     // 形象
     int     m_role = 0;
     QString m_colorKey = QStringLiteral("blue");
+    // 让路（半透明 / 遮挡敏感区）
+    QGraphicsOpacityEffect* m_effect = nullptr;
+    double  m_opacity = 0.62;
+    QRect   m_busyRect;
+    bool    m_roamFull = false;     // true = 全窗口自由巡逻
 };
 
 const QStringList MascotWidget::m_sayings = {
@@ -794,12 +959,18 @@ MainWindow::MainWindow(QWidget* parent)
     m_edgeBars->setGeometry(rect());
     m_edgeBars->raise();
 
-    // 互动吉祥物（悬浮底部巡逻）
+    // 互动吉祥物（底部巡逻）—— 常驻半透明，靠边待着不挡正文
     m_mascot = new MascotWidget(this);
-    m_mascot->setPlayArea(4, width() - 4);
-    m_mascot->setBaseY(height() - statusBar()->height() - 122);
-    m_mascot->move(260, height() - statusBar()->height() - 122);
+    m_mascot->setRoamFull(DatabaseManager::instance().getSetting("mascot_roam", "0") == "1");
+    m_mascotRoam = m_mascot->roamFull();
+    m_mascot->roamToggleRequested = [this](bool) { updateMascotPlayArea(); };
+    updateMascotPlayArea();
+    m_mascot->move(8, height() - statusBar()->height() - 122);
     m_mascot->raise();
+    // 左侧栏宽度变化 → 重新计算巡逻范围
+    connect(m_vSplitter, &QSplitter::splitterMoved, this, [this](int, int) {
+        updateMascotPlayArea();
+    });
     m_mascot->statsRequested = [this]() {
         StatsDialog dlg(this);
         dlg.exec();
@@ -867,9 +1038,17 @@ void MainWindow::buildUi()
     connect(m_searchEdit, &QLineEdit::textChanged, this, &MainWindow::onSearchTextChanged);
     leftLayout->addWidget(m_searchEdit);
 
-    m_categoryTree = new QTreeWidget(leftWidget);
+    m_categoryTree = new CategoryTreeWidget(leftWidget);
     m_categoryTree->setHeaderHidden(true);
     m_categoryTree->setMinimumWidth(170);
+    // 接受从笔记列表拖过来的笔记（拖到分类上 = 重新归类）
+    m_categoryTree->setAcceptDrops(true);
+    m_categoryTree->setDragDropMode(QAbstractItemView::DropOnly);
+    m_categoryTree->setDropIndicatorShown(true);
+    static_cast<CategoryTreeWidget*>(m_categoryTree)->notesDropped =
+        [this](int cid, QVector<int> ids) {
+            moveNotesToCategory(ids, cid);
+        };
     connect(m_categoryTree, &QTreeWidget::currentItemChanged,
             this, [this](QTreeWidgetItem* cur, QTreeWidgetItem*) { onCategoryChanged(); Q_UNUSED(cur); });
     leftLayout->addWidget(m_categoryTree, 3);
@@ -911,21 +1090,35 @@ void MainWindow::buildUi()
     midHeader->addWidget(m_sortCmb);
     midLayout->addLayout(midHeader);
 
-    m_noteList = new QListWidget(midWidget);
-    m_noteList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_noteList = new NoteListWidget(midWidget);
+    m_noteList->setSelectionMode(QAbstractItemView::ExtendedSelection);   // 支持多选后批量归类
     m_noteList->setSpacing(2);
     m_noteList->setUniformItemSizes(false);
+    // 允许把笔记拖到左侧分类树上（重新归类）
+    m_noteList->setDragEnabled(true);
+    m_noteList->setDragDropMode(QAbstractItemView::DragOnly);
+    m_noteList->setDefaultDropAction(Qt::MoveAction);
     connect(m_noteList, &QListWidget::itemClicked, this, &MainWindow::onNoteListItemClicked);
     connect(m_noteList, &QListWidget::itemDoubleClicked, this, &MainWindow::onNoteListItemDoubleClicked);
-    // 右键菜单：学习状态 + 收藏 + 删除
+    // 右键菜单：学习状态 + 移动到分类 + 收藏 + 删除
     m_noteList->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_noteList, &QWidget::customContextMenuRequested, this, [this](const QPoint& pos) {
         QListWidgetItem* item = m_noteList->itemAt(pos);
         if (!item) return;
-        m_noteList->setCurrentItem(item);
+        if (!item->isSelected())
+            m_noteList->setCurrentItem(item);
         int nid = item->data(Qt::UserRole).toInt();
         if (nid <= 0) return;
         Note n = DatabaseManager::instance().noteById(nid);
+
+        // 选中的笔记（右键的那条也算在内）
+        QVector<int> targets;
+        for (QListWidgetItem* it : m_noteList->selectedItems()) {
+            int id = it->data(Qt::UserRole).toInt();
+            if (id > 0) targets << id;
+        }
+        if (!targets.contains(nid))
+            targets << nid;
 
         QMenu menu(this);
         // 学习状态子菜单
@@ -967,6 +1160,48 @@ void MainWindow::buildUi()
             if (m_mascot)
                 m_mascot->say(QStringLiteral("已改名为「%1」").arg(t));
         });
+        menu.addSeparator();
+        // 📂 移动到分类（解决"新建的笔记不能重新归类 / 新建分类吸纳不了旧笔记"）
+        {
+            QMenu* moveMenu = menu.addMenu(targets.size() > 1
+                ? QStringLiteral("📂 移动到分类（%1 篇）").arg(targets.size())
+                : QStringLiteral("📂 移动到分类"));
+            QAction* unCat = moveMenu->addAction(QStringLiteral("🚫 未分类（移出分类）"),
+                                                 this, [this, targets]() {
+                moveNotesToCategory(targets, 0);
+            });
+            if (n.categoryId <= 0)
+                unCat->setEnabled(false);
+            moveMenu->addSeparator();
+
+            QVector<Category> allCats = DatabaseManager::instance().allCategories();
+            if (allCats.isEmpty()) {
+                QAction* empty = moveMenu->addAction(QStringLiteral("（还没有分类，先在左侧新建）"));
+                empty->setEnabled(false);
+            } else {
+                std::function<void(int, int)> addCats = [&](int parentId, int depth) {
+                    for (const Category& c : allCats) {
+                        if (c.parentId != parentId)
+                            continue;
+                        QString label;
+                        for (int i = 0; i < depth; ++i)
+                            label += QStringLiteral("　");
+                        if (depth > 0)
+                            label += QStringLiteral("└ ");
+                        label += c.name;
+                        QAction* act = moveMenu->addAction(label, this, [this, targets, id = c.id]() {
+                            moveNotesToCategory(targets, id);
+                        });
+                        if (c.id == n.categoryId) {
+                            act->setCheckable(true);
+                            act->setChecked(true);
+                        }
+                        addCats(c.id, depth + 1);
+                    }
+                };
+                addCats(0, 0);
+            }
+        }
         menu.addAction(n.isFavorite ? QStringLiteral("★ 取消收藏") : QStringLiteral("☆ 收藏"),
                        this, &MainWindow::onToggleFavorite);
         menu.addAction(QStringLiteral("🗑 删除"), this, &MainWindow::onDeleteNote);
@@ -1486,6 +1721,75 @@ void MainWindow::onCategoryChanged()
 }
 
 // ============================================================================
+// 笔记重新归类（笔记列表右键「移动到分类」/ 拖拽到左侧分类树）
+// ============================================================================
+void MainWindow::moveNotesToCategory(const QVector<int>& noteIds, int categoryId)
+{
+    if (noteIds.isEmpty())
+        return;
+
+    DatabaseManager& db = DatabaseManager::instance();
+    int moved = 0;
+    for (int id : noteIds) {
+        if (id > 0 && db.setNoteCategory(id, categoryId))
+            ++moved;
+    }
+    if (moved <= 0)
+        return;
+
+    QString name = (categoryId > 0) ? db.categoryName(categoryId) : QString();
+    if (name.isEmpty())
+        name = QStringLiteral("未分类");
+
+    refreshCategoryTree();
+    refreshNoteList();
+
+    if (m_mascot) {
+        m_mascot->say(moved > 1
+            ? QStringLiteral("%1 篇笔记都搬到「%2」了 📂").arg(moved).arg(name)
+            : QStringLiteral("已移入「%1」📂").arg(name));
+    }
+    statusBar()->showMessage(QStringLiteral("已把 %1 篇笔记移到「%2」").arg(moved).arg(name), 2500);
+}
+
+// ============================================================================
+// 吉祥物：巡逻范围（靠边 / 全窗口）+ 让路区（编辑区）
+// ============================================================================
+void MainWindow::updateMascotPlayArea()
+{
+    if (!m_mascot)
+        return;
+
+    m_mascotRoam = m_mascot->roamFull();
+
+    // 靠边模式：只在左侧栏范围内走动，绝不压到编辑区
+    int leftW = 220;
+    if (m_vSplitter) {
+        if (QWidget* left = m_vSplitter->widget(0)) {
+            if (left->isVisible() && left->width() > 60)
+                leftW = left->width();
+        }
+    }
+
+    const int xMin = 4;
+    const int xMax = m_mascotRoam ? qMax(leftW, width() - 4) : qMax(leftW, 200);
+    m_mascot->setPlayArea(xMin, xMax);
+    m_mascot->setBaseY(height() - statusBar()->height() - 122);
+
+    // 让路区：编辑区（鼠标在这里时小人自动淡出，不抢视线）
+    QRect busy;
+    if (m_editorStack && m_editorStack->isVisible())
+        busy = QRect(m_editorStack->mapToGlobal(QPoint(0, 0)), m_editorStack->size());
+    m_mascot->setBusyRect(m_mascotRoam ? busy : QRect());
+
+    // 越界校正（切模式后立刻回到合法范围）
+    QPoint p = m_mascot->pos();
+    int nx = qBound(xMin, p.x(), qMax(xMin, xMax - m_mascot->width()));
+    if (nx != p.x())
+        m_mascot->move(nx, p.y());
+}
+
+// ============================================================================
 // 笔记操作
 // ============================================================================
 void MainWindow::onNewNote()
@@ -1901,14 +2205,22 @@ void MainWindow::toggleFocusMode()
         m_normalSizes = m_vSplitter->sizes();
         left->hide();
         mid->hide();
-        statusBar()->showMessage(QStringLiteral("专注模式：按 F11 退出"), 3000);
+        // 专注模式：小人先撤（别挡着一整屏正文）
         if (m_mascot)
-            m_mascot->say(QStringLiteral("专注模式启动，专心写！✍️"));
+            m_mascot->hide();
+        statusBar()->showMessage(
+            QStringLiteral("专注模式：再点一次工具栏「🖥️ 专注编辑」退出"), 3000);
     } else {
         left->show();
         mid->show();
         if (!m_normalSizes.isEmpty())
             m_vSplitter->setSizes(m_normalSizes);
+        if (m_mascot) {
+            m_mascot->show();
+            m_mascot->raise();
+            m_mascot->say(QStringLiteral("我回来啦～"));
+        }
+        updateMascotPlayArea();
         statusBar()->showMessage(QStringLiteral("已退出专注模式"), 2000);
     }
     m_editor->setFocus();
@@ -2110,8 +2422,7 @@ void MainWindow::resizeEvent(QResizeEvent* event)
     if (m_edgeBars)
         m_edgeBars->setGeometry(rect());
     if (m_mascot) {
-        m_mascot->setPlayArea(4, width() - 4);
-        m_mascot->setBaseY(height() - statusBar()->height() - 122);
+        updateMascotPlayArea();
         m_mascot->raise();
     }
 }

@@ -4,6 +4,17 @@
 
 所有数据保存在本地单个 SQLite 文件里，不依赖任何云端服务。
 
+## 📦 下载预编译版（Windows）
+
+不想自己装 Qt 和 Visual Studio 的，直接下编译好的压缩包：
+
+**[NoteBook v1.0.0 — Windows 64 位免安装版（14.5 MB）](https://github.com/LiuDaiH/qt-notebook/releases/download/v1.0.0/NoteBook-v1.0.0-win64.zip)**
+
+解压整个文件夹后双击 `NoteBook.exe` 即可，首次启动会在同目录自动生成空的 `notebook.db`。
+系统要求 Windows 10 64 位及以上；包内已带 Qt 运行时、SQLite 驱动、OpenSSL 与 VC++ 运行库。
+
+其他版本和更新记录见 [Releases](https://github.com/LiuDaiH/qt-notebook/releases)。
+
 ## ✨ 功能特性
 
 | 模块 | 说明 |
